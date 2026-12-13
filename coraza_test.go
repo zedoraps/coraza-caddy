@@ -1393,3 +1393,65 @@ func TestInterruptionActions(t *testing.T) {
 		})
 	}
 }
+
+func TestLogDetectionOnlyViolation(t *testing.T) {
+	newWAF := func(t *testing.T, engine string) corazaWAF.WAF {
+		t.Helper()
+		waf, err := corazaWAF.NewWAF(corazaWAF.NewWAFConfig().WithDirectives(
+			"SecRuleEngine " + engine + `
+			SecRule REQUEST_URI "@beginsWith /attack" "id:1001,phase:1,deny,status:403,log"
+			SecRule REQUEST_URI "@beginsWith /attack" "id:1002,phase:1,redirect:https://example.com/,log"`,
+		))
+		require.NoError(t, err)
+		return waf
+	}
+
+	tests := []struct {
+		name    string
+		engine  string
+		uri     string
+		wrap    bool // hide the transaction behind a type without DetectionOnlyInterruption
+		wantLog bool
+	}{
+		{name: "would-be block is logged", engine: "DetectionOnly", uri: "/attack", wantLog: true},
+		{name: "no rule would block", engine: "DetectionOnly", uri: "/fine"},
+		{name: "engine On has no would-be block", engine: "On", uri: "/attack"},
+		{name: "transaction without the method", engine: "DetectionOnly", uri: "/attack", wrap: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			m := corazaModule{logger: zap.New(core)}
+
+			var tx types.Transaction = newWAF(t, tt.engine).NewTransactionWithID("tx-detect")
+			defer tx.Close()
+			tx.ProcessURI(tt.uri, "GET", "HTTP/1.1")
+			tx.ProcessRequestHeaders()
+			if tt.wrap {
+				tx = &txCloseErrWrapper{Transaction: tx}
+			}
+
+			req := httptest.NewRequest(http.MethodGet, tt.uri, nil)
+			req.RemoteAddr = "203.0.113.9:4321"
+			m.logDetectionOnlyViolation(req, tx)
+
+			if !tt.wantLog {
+				require.Equal(t, 0, logs.Len())
+				return
+			}
+			require.Equal(t, 1, logs.Len())
+			entry := logs.All()[0]
+			require.Equal(t, zapcore.WarnLevel, entry.Level)
+			require.Equal(t, "WAF rule violation detected, not enforced (DetectionOnly)", entry.Message)
+			fields := entry.ContextMap()
+			// the first rule that would have interrupted, not the later redirect
+			require.Equal(t, int64(1001), fields["rule_id"])
+			require.Equal(t, "deny", fields["action"])
+			require.Equal(t, int64(403), fields["status"])
+			require.Equal(t, false, fields["enforced"])
+			require.Equal(t, "tx-detect", fields["unique_id"])
+			require.Equal(t, "203.0.113.9", fields["client_ip"])
+			require.Equal(t, tt.uri, fields["uri"])
+		})
+	}
+}
