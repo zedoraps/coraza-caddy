@@ -1372,26 +1372,61 @@ func checkInterruption(t *testing.T, client *http.Client, addr string, tc interr
 }
 
 func TestInterruptionActions(t *testing.T) {
-	addr := startInterruptionServer(t, "", "")
-	client := interruptionClient(false)
-
-	for _, tc := range []interruptionCase{
-		{path: "/pass", wantStatus: 200, wantBody: "origin body"},
-		{path: "/p1/deny", wantStatus: 403},
-		{path: "/p1/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
-		{path: "/p1/redirect301", wantStatus: 301, wantLocation: "https://example.com/moved"},
-		{path: "/p1/drop", wantDropped: true},
-		{path: "/p3/deny", wantStatus: 403},
-		{path: "/p3/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
-		{path: "/p3/drop", wantDropped: true},
-		{path: "/p4/deny", wantStatus: 403},
-		{path: "/p4/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
-		{path: "/p4/drop", wantDropped: true},
-	} {
-		t.Run(tc.path, func(t *testing.T) {
-			checkInterruption(t, client, addr, tc)
-		})
+	const handleErrors = `handle_errors {
+			respond "BLOCK-PAGE {err.status_code} {err.message}" {err.status_code}
+		}`
+	const encode = `encode {
+			gzip
+			minimum_length 1
+		}`
+	configs := []struct {
+		name      string
+		siteExtra string
+		pageFor   func(status, rule int) string // body of a deny; nil means an empty body
+	}{
+		{name: "no handle_errors"},
+		{name: "handle_errors", siteExtra: handleErrors, pageFor: blockPage},
+		{name: "handle_errors and encode", siteExtra: handleErrors + "\n" + encode, pageFor: blockPage},
 	}
+	for _, cfg := range configs {
+		for _, h2c := range []bool{false, true} {
+			name := cfg.name + "/HTTP1.1"
+			if h2c {
+				name = cfg.name + "/h2c"
+			}
+			t.Run(name, func(t *testing.T) {
+				addr := startInterruptionServer(t, cfg.siteExtra, "protocols h1 h2c")
+				client := interruptionClient(h2c)
+				deny := func(status, rule int) string {
+					if cfg.pageFor == nil {
+						return ""
+					}
+					return cfg.pageFor(status, rule)
+				}
+				for _, tc := range []interruptionCase{
+					{path: "/pass", wantStatus: 200, wantBody: "origin body"},
+					{path: "/p1/deny", wantStatus: 403, wantBody: deny(403, 101)},
+					{path: "/p1/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
+					{path: "/p1/redirect301", wantStatus: 301, wantLocation: "https://example.com/moved"},
+					{path: "/p1/drop", wantDropped: true},
+					{path: "/p3/deny", wantStatus: 403, wantBody: deny(403, 301)},
+					{path: "/p3/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
+					{path: "/p3/drop", wantDropped: true},
+					{path: "/p4/deny", wantStatus: 403, wantBody: deny(403, 401)},
+					{path: "/p4/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
+					{path: "/p4/drop", wantDropped: true},
+				} {
+					t.Run(tc.path, func(t *testing.T) {
+						checkInterruption(t, client, addr, tc)
+					})
+				}
+			})
+		}
+	}
+}
+
+func blockPage(status, rule int) string {
+	return fmt.Sprintf("BLOCK-PAGE %d interruption triggered by rule %d (deny)", status, rule)
 }
 
 func TestLogDetectionOnlyViolation(t *testing.T) {

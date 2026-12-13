@@ -60,6 +60,9 @@ type rwInterceptor struct {
 	wroteBufferedBodyToDownstream bool
 	isHijacked                    bool
 	allowFlushing                 bool
+	// headersBefore are the response headers set before the next handler
+	// ran; on an interruption the headers are reset to them.
+	headersBefore http.Header
 }
 
 // WriteHeader records the status code to be sent right before the moment
@@ -110,21 +113,32 @@ func (i *rwInterceptor) flushWriteHeader() {
 	}
 }
 
-// interrupt replaces the response with the outcome of an interruption raised
-// in a response phase: the status of a deny, or the status and Location of a
-// redirect. For a drop nothing is written; ServeHTTP aborts the connection
-// once the next handler has returned.
-func (i *rwInterceptor) interrupt(it *types.Interruption) {
-	i.cleanHeaders()
-	if it.Action == "drop" {
+// interrupt handles an interruption raised in a response phase. Nothing is
+// written here: the headers the next handler set (the upstream response's)
+// are dropped, the rest of the response is discarded, and ServeHTTP answers
+// the interruption the same way as one raised in a request phase, once the
+// next handler has returned. That is only possible while nothing has been
+// sent to the client; see responseStarted.
+func (i *rwInterceptor) interrupt(*types.Interruption) {
+	if i.responseStarted() {
 		return
 	}
-	i.Header().Set("Content-Length", "0")
-	if it.Action == "redirect" && it.Data != "" {
-		i.Header().Set("Location", it.Data)
+	i.restoreHeaders()
+}
+
+// responseStarted reports whether the status line, and possibly part of the
+// body, has already been sent to the client.
+func (i *rwInterceptor) responseStarted() bool {
+	return i.isWriteHeaderFlush
+}
+
+// restoreHeaders resets the response headers to those set before the next
+// handler ran.
+func (i *rwInterceptor) restoreHeaders() {
+	i.cleanHeaders()
+	for k, vv := range i.headersBefore {
+		i.w.Header()[k] = vv
 	}
-	i.overrideWriteHeader(obtainStatusCodeFromInterruptionOrDefault(it, i.statusCode))
-	i.flushWriteHeader()
 }
 
 // cleanHeaders removes all headers from the response
@@ -161,7 +175,7 @@ func (i *rwInterceptor) Write(b []byte) (int, error) {
 		// to it, otherwise we just send it to the response writer.
 		it, n, err := i.tx.WriteResponseBody(b)
 		if it != nil {
-			// if there is an interruption we must clean the headers and override the status code
+			// ServeHTTP answers the interruption
 			i.interrupt(it)
 			// We return the number of bytes as according to the interface io.Writer
 			// if we don't return an error, the number of bytes written is len(p).
@@ -253,6 +267,7 @@ type responseWriter interface {
 	http.ResponseWriter
 	io.ReaderFrom
 	http.Flusher
+	responseStarted() bool
 }
 
 var _ responseWriter = (*rwInterceptor)(nil)
@@ -267,7 +282,7 @@ func wrap(w http.ResponseWriter, r *http.Request, tx types.Transaction) (
 	http.ResponseWriter,
 	func(types.Transaction, *http.Request) error,
 ) { // nolint:gocyclo
-	i := &rwInterceptor{w: w, tx: tx, proto: r.Proto, statusCode: 200}
+	i := &rwInterceptor{w: w, tx: tx, proto: r.Proto, statusCode: 200, headersBefore: w.Header().Clone()}
 
 	responseProcessor := func(tx types.Transaction, r *http.Request) error {
 		// If the connection has been hijacked (e.g. WebSocket upgrade),
@@ -294,20 +309,9 @@ func wrap(w http.ResponseWriter, r *http.Request, tx types.Transaction) (
 					Err:        err,
 				}
 			} else if it != nil {
-				// if there is an interruption we must clean the headers and override the status code
+				// ServeHTTP answers the interruption
 				i.interrupt(it)
-				if it.Action != "deny" {
-					// a redirect is complete once written, and a drop is
-					// carried out by ServeHTTP
-					return nil
-				}
-				code := obtainStatusCodeFromInterruptionOrDefault(it, i.statusCode)
-
-				return caddyhttp.HandlerError{
-					ID:         tx.ID(),
-					StatusCode: code,
-					Err:        interruptionError(it),
-				}
+				return nil
 			}
 
 			return i.writeBufferedResponseBodyToDownstream()

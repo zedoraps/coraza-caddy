@@ -880,6 +880,12 @@ func TestRegularRequestStillProcessesResponseBody(t *testing.T) {
 	require.NoError(t, err)
 
 	err = processResponse(tx, r)
-	// The rule should have triggered and returned an error
-	require.Error(t, err, "response body rule should still trigger for non-WebSocket requests")
+	require.NoError(t, err)
+	// The rule should have triggered; nothing of the response is written, as
+	// ServeHTTP answers the interruption.
+	it := tx.Interruption()
+	require.NotNil(t, it, "response body rule should still trigger for non-WebSocket requests")
+	require.Equal(t, 100, it.RuleID)
+	require.Empty(t, rec.Body.String())
+	require.Empty(t, rec.Header().Get("Content-Type"), "headers of the blocked response must be dropped")
 }
