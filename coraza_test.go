@@ -685,6 +685,56 @@ func TestNewErrorCb(t *testing.T) {
 		require.GreaterOrEqual(t, logs.Len(), 1)
 		require.Equal(t, zapcore.WarnLevel, logs.All()[0].Level)
 	})
+
+	// The message stays the ModSecurity-style line; the details are also
+	// available as structured fields.
+	t.Run("structured fields", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+
+		waf, err := corazaWAF.NewWAF(
+			corazaWAF.NewWAFConfig().
+				WithErrorCallback(newErrorCb(zap.New(core))).
+				WithDirectives(
+					`SecRuleEngine On
+					SecRule ARGS:q "@contains attack" "id:942100,phase:2,deny,status:403,log,severity:CRITICAL,msg:'SQL Injection Attack',logdata:'Matched Data: %{MATCHED_VAR}',tag:'attack-sqli',tag:'paranoia-level/1',rev:'2',ver:'OWASP_CRS/4.30.0',maturity:9,accuracy:8"`,
+				),
+		)
+		require.NoError(t, err)
+
+		tx := waf.NewTransactionWithID("tx-fields")
+		tx.ProcessConnection("203.0.113.7", 0, "", 0)
+		tx.ProcessURI("/search?q=attack", "GET", "HTTP/1.1")
+		tx.ProcessRequestHeaders()
+		_, err = tx.ProcessRequestBody()
+		require.NoError(t, err)
+		tx.ProcessLogging()
+		tx.Close()
+
+		require.Equal(t, 1, logs.Len())
+		entry := logs.All()[0]
+		require.Equal(t, zapcore.ErrorLevel, entry.Level)
+		require.Contains(t, entry.Message, `[id "942100"]`)
+		require.Contains(t, entry.Message, `[msg "SQL Injection Attack"]`)
+
+		fields := entry.ContextMap()
+		require.Equal(t, int64(942100), fields["rule_id"])
+		require.Equal(t, "SQL Injection Attack", fields["rule_msg"])
+		require.Equal(t, "Matched Data: attack", fields["rule_data"])
+		require.Equal(t, "critical", fields["severity"])
+		require.Equal(t, []any{"attack-sqli", "paranoia-level/1"}, fields["tags"])
+		require.Equal(t, int64(2), fields["phase"])
+		require.Equal(t, "2", fields["rev"])
+		require.Equal(t, "OWASP_CRS/4.30.0", fields["ver"])
+		require.Equal(t, int64(9), fields["maturity"])
+		require.Equal(t, int64(8), fields["accuracy"])
+		require.Equal(t, []any{"ARGS:q"}, fields["matched_vars"])
+		require.Equal(t, true, fields["disruptive"])
+		require.Equal(t, "/search?q=attack", fields["uri"])
+		require.Equal(t, "203.0.113.7", fields["client_ip"])
+		require.Equal(t, "tx-fields", fields["unique_id"])
+		require.Contains(t, fields, "file")
+		require.Contains(t, fields, "line")
+	})
 }
 
 func TestResponseBody(t *testing.T) {
