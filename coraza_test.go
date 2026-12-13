@@ -1215,3 +1215,131 @@ func TestViolationLogClientIPFromXFF(t *testing.T) {
 	require.Equal(t, float64(9306), entry["rule_id"])
 	require.Equal(t, "deny", entry["action"])
 }
+
+// interruptionRules interrupt /p<phase>/<action> in the phase and with the
+// action named by the path.
+const interruptionRules = `
+				SecRuleEngine On
+				SecResponseBodyAccess On
+				SecResponseBodyMimeType text/plain
+				SecRule REQUEST_URI "@beginsWith /p1/deny" "id:101,phase:1,deny,status:403,log"
+				SecRule REQUEST_URI "@beginsWith /p1/redirect301" "id:102,phase:1,status:301,redirect:https://example.com/moved,log"
+				SecRule REQUEST_URI "@beginsWith /p1/redirect" "id:103,phase:1,redirect:https://example.com/blocked,log"
+				SecRule REQUEST_URI "@beginsWith /p1/drop" "id:104,phase:1,drop,log"
+				SecRule REQUEST_URI "@beginsWith /p3/deny" "id:301,phase:3,deny,status:403,log"
+				SecRule REQUEST_URI "@beginsWith /p3/redirect" "id:303,phase:3,redirect:https://example.com/blocked,log"
+				SecRule REQUEST_URI "@beginsWith /p3/drop" "id:304,phase:3,drop,log"
+				SecRule REQUEST_URI "@beginsWith /p4/deny" "id:401,phase:4,deny,status:403,log"
+				SecRule REQUEST_URI "@beginsWith /p4/redirect" "id:403,phase:4,redirect:https://example.com/blocked,log"
+				SecRule REQUEST_URI "@beginsWith /p4/drop" "id:404,phase:4,drop,log"
+`
+
+// startInterruptionServer starts Caddy with the coraza_waf handler and
+// interruptionRules in front of an origin that answers with a text/plain body
+// and an X-Origin header. siteExtra is added to the site block and
+// globalExtra to the servers block of the global options. It returns the
+// address Caddy listens on.
+func startInterruptionServer(t *testing.T, siteExtra, globalExtra string) string {
+	t.Helper()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("X-Origin", "leaked")
+		fmt.Fprint(w, "origin body")
+	}))
+	t.Cleanup(origin.Close)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	caddyPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	tester := caddytest.NewTester(t)
+	tester.InitServer(fmt.Sprintf(`{
+		admin localhost:%d
+		auto_https off
+		order coraza_waf first
+		servers {
+			%s
+		}
+	}
+	:%d {
+		coraza_waf {
+			directives `+"`"+interruptionRules+"`"+`
+		}
+		%s
+		reverse_proxy %s
+	}`, caddytest.Default.AdminPort, globalExtra, caddyPort, siteExtra, origin.Listener.Addr().String()), "caddyfile")
+	return fmt.Sprintf("127.0.0.1:%d", caddyPort)
+}
+
+// interruptionClient does not follow redirects and does not reuse
+// connections, so that a dropped connection shows as an error on its request.
+func interruptionClient(h2c bool) *http.Client {
+	tr := &http.Transport{DisableKeepAlives: !h2c}
+	if h2c {
+		tr.Protocols = new(http.Protocols)
+		tr.Protocols.SetUnencryptedHTTP2(true)
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// interruptionCase is what the client must observe for a request.
+type interruptionCase struct {
+	path         string
+	wantDropped  bool
+	wantStatus   int
+	wantLocation string
+	wantBody     string
+}
+
+func checkInterruption(t *testing.T, client *http.Client, addr string, tc interruptionCase) {
+	t.Helper()
+	res, err := client.Get("http://" + addr + tc.path)
+	if tc.wantDropped {
+		if err == nil {
+			body, _ := io.ReadAll(res.Body)
+			res.Body.Close()
+			t.Fatalf("expected the connection to be dropped, got status %d and body %q", res.StatusCode, body)
+		}
+		return
+	}
+	require.NoError(t, err)
+	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, tc.wantStatus, res.StatusCode)
+	require.Equal(t, tc.wantLocation, res.Header.Get("Location"))
+	require.Equal(t, tc.wantBody, string(body))
+	if tc.wantBody != "origin body" {
+		require.Empty(t, res.Header.Get("X-Origin"), "a header of the origin response leaked")
+	}
+}
+
+func TestInterruptionActions(t *testing.T) {
+	addr := startInterruptionServer(t, "", "")
+	client := interruptionClient(false)
+
+	for _, tc := range []interruptionCase{
+		{path: "/pass", wantStatus: 200, wantBody: "origin body"},
+		{path: "/p1/deny", wantStatus: 403},
+		{path: "/p1/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
+		{path: "/p1/redirect301", wantStatus: 301, wantLocation: "https://example.com/moved"},
+		{path: "/p1/drop", wantDropped: true},
+		{path: "/p3/deny", wantStatus: 403},
+		{path: "/p3/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
+		{path: "/p3/drop", wantDropped: true},
+		{path: "/p4/deny", wantStatus: 403},
+		{path: "/p4/redirect", wantStatus: 302, wantLocation: "https://example.com/blocked"},
+		{path: "/p4/drop", wantDropped: true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			checkInterruption(t, client, addr, tc)
+		})
+	}
+}

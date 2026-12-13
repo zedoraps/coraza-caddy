@@ -311,6 +311,16 @@ func (m corazaModule) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 		}
 	} else if it != nil {
 		m.logViolation(r, tx, it)
+		switch it.Action {
+		case "drop":
+			dropConnection()
+		case "redirect":
+			// Written here, like Caddy's redir: a redirect is not an error to
+			// be rendered by handle_errors.
+			w.Header().Set("Location", it.Data)
+			w.WriteHeader(obtainStatusCodeFromInterruptionOrDefault(it, http.StatusFound))
+			return nil
+		}
 		return caddyhttp.HandlerError{
 			StatusCode: obtainStatusCodeFromInterruptionOrDefault(it, http.StatusOK),
 			ID:         tx.ID(),
@@ -326,10 +336,14 @@ func (m corazaModule) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 		err = processResponse(tx, r)
 	}
 	// The request phases did not interrupt, so any interruption now comes from
-	// the response phases (3/4). The interceptor already sent the status code;
-	// here we only make sure it is logged like a request-phase block.
+	// the response phases (3/4). The interceptor already sent the status code
+	// of a deny or redirect; here we make sure it is logged like a
+	// request-phase block, and carry out a drop, for which nothing was written.
 	if it := tx.Interruption(); it != nil {
 		m.logViolation(r, tx, it)
+		if it.Action == "drop" {
+			dropConnection()
+		}
 	}
 	return err
 }

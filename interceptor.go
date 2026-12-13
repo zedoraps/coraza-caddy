@@ -65,7 +65,7 @@ type rwInterceptor struct {
 // WriteHeader records the status code to be sent right before the moment
 // the body is being written.
 func (i *rwInterceptor) WriteHeader(statusCode int) {
-	if i.wroteHeader {
+	if i.wroteHeader || i.tx.IsInterrupted() {
 		return
 	}
 
@@ -78,10 +78,7 @@ func (i *rwInterceptor) WriteHeader(statusCode int) {
 	i.statusCode = statusCode
 
 	if it := i.tx.ProcessResponseHeaders(statusCode, i.proto); it != nil {
-		i.cleanHeaders()
-		i.Header().Set("Content-Length", "0")
-		i.statusCode = obtainStatusCodeFromInterruptionOrDefault(it, i.statusCode)
-		i.flushWriteHeader()
+		i.interrupt(it)
 		return
 	}
 
@@ -111,6 +108,23 @@ func (i *rwInterceptor) flushWriteHeader() {
 		i.w.WriteHeader(i.statusCode)
 		i.isWriteHeaderFlush = true
 	}
+}
+
+// interrupt replaces the response with the outcome of an interruption raised
+// in a response phase: the status of a deny, or the status and Location of a
+// redirect. For a drop nothing is written; ServeHTTP aborts the connection
+// once the next handler has returned.
+func (i *rwInterceptor) interrupt(it *types.Interruption) {
+	i.cleanHeaders()
+	if it.Action == "drop" {
+		return
+	}
+	i.Header().Set("Content-Length", "0")
+	if it.Action == "redirect" && it.Data != "" {
+		i.Header().Set("Location", it.Data)
+	}
+	i.overrideWriteHeader(obtainStatusCodeFromInterruptionOrDefault(it, i.statusCode))
+	i.flushWriteHeader()
 }
 
 // cleanHeaders removes all headers from the response
@@ -148,11 +162,7 @@ func (i *rwInterceptor) Write(b []byte) (int, error) {
 		it, n, err := i.tx.WriteResponseBody(b)
 		if it != nil {
 			// if there is an interruption we must clean the headers and override the status code
-			i.cleanHeaders()
-			i.Header().Set("Content-Length", "0")
-			i.overrideWriteHeader(obtainStatusCodeFromInterruptionOrDefault(it, i.statusCode))
-			// We only flush the status code after an interruption.
-			i.flushWriteHeader()
+			i.interrupt(it)
 			// We return the number of bytes as according to the interface io.Writer
 			// if we don't return an error, the number of bytes written is len(p).
 			// See https://pkg.go.dev/io#Writer
@@ -185,6 +195,9 @@ func (i *rwInterceptor) ReadFrom(r io.Reader) (n int64, err error) {
 }
 
 func (i *rwInterceptor) Flush() {
+	if i.tx.IsInterrupted() {
+		return
+	}
 	if !i.wroteHeader {
 		i.WriteHeader(http.StatusOK)
 	}
@@ -282,11 +295,13 @@ func wrap(w http.ResponseWriter, r *http.Request, tx types.Transaction) (
 				}
 			} else if it != nil {
 				// if there is an interruption we must clean the headers and override the status code
-				i.cleanHeaders()
-				i.Header().Set("Content-Length", "0")
+				i.interrupt(it)
+				if it.Action != "deny" {
+					// a redirect is complete once written, and a drop is
+					// carried out by ServeHTTP
+					return nil
+				}
 				code := obtainStatusCodeFromInterruptionOrDefault(it, i.statusCode)
-				i.overrideWriteHeader(code)
-				i.flushWriteHeader()
 
 				return caddyhttp.HandlerError{
 					ID:         tx.ID(),
@@ -334,16 +349,31 @@ func wrap(w http.ResponseWriter, r *http.Request, tx types.Transaction) (
 }
 
 // obtainStatusCodeFromInterruptionOrDefault returns the desired status code derived from the interruption
-// on a "deny" action or a default value.
+// on a "deny" or "redirect" action, or a default value.
 func obtainStatusCodeFromInterruptionOrDefault(it *types.Interruption, defaultStatusCode int) int {
-	if it.Action == "deny" {
+	switch it.Action {
+	case "deny":
 		statusCode := it.Status
 		if statusCode == 0 {
 			statusCode = 403
 		}
 
 		return statusCode
+	case "redirect":
+		// Coraza's redirect action only sets one of these, 302 by default.
+		switch it.Status {
+		case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect:
+			return it.Status
+		}
+		return http.StatusFound
 	}
 
 	return defaultStatusCode
+}
+
+// dropConnection ends the request without sending a response, the way
+// Caddy's abort directive does: net/http closes the connection on HTTP/1.x
+// and resets the stream on HTTP/2 and HTTP/3. It does not return.
+func dropConnection() {
+	panic(http.ErrAbortHandler)
 }
