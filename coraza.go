@@ -281,6 +281,7 @@ func (m corazaModule) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 
 	tx := m.waf.NewTransactionWithID(id)
 	defer func() {
+		m.logDetectionOnlyViolation(r, tx)
 		tx.ProcessLogging()
 		if err := tx.Close(); err != nil {
 			m.logger.Warn("Failed to close the transaction", zap.String("tx_id", tx.ID()), zap.Error(err))
@@ -357,6 +358,39 @@ func (m corazaModule) logViolation(r *http.Request, tx types.Transaction, it *ty
 		zap.String("unique_id", tx.ID()),
 		zap.Int("rule_id", it.RuleID),
 		zap.String("action", it.Action),
+	)
+}
+
+// detectionOnlyInterrupter is implemented by Coraza's transaction. The
+// method is not part of the public types.Transaction interface (a TODO for
+// Coraza v4), so it is reached by a type assertion.
+type detectionOnlyInterrupter interface {
+	DetectionOnlyInterruption() *types.Interruption
+}
+
+// logDetectionOnlyViolation logs the interruption a rule would have caused
+// if the rule engine were On instead of DetectionOnly. It logs nothing when
+// no rule would have interrupted, or when the transaction does not expose
+// the would-be interruption.
+func (m corazaModule) logDetectionOnlyViolation(r *http.Request, tx types.Transaction) {
+	dt, ok := tx.(detectionOnlyInterrupter)
+	if !ok {
+		return
+	}
+	it := dt.DetectionOnlyInterruption()
+	if it == nil {
+		return
+	}
+	client, _ := getClientAddress(r)
+	m.logger.Warn("WAF rule violation detected, not enforced (DetectionOnly)",
+		zap.String("hostname", r.Host),
+		zap.String("uri", r.RequestURI),
+		zap.String("client_ip", client),
+		zap.String("unique_id", tx.ID()),
+		zap.Int("rule_id", it.RuleID),
+		zap.String("action", it.Action),
+		zap.Int("status", it.Status),
+		zap.Bool("enforced", false),
 	)
 }
 
