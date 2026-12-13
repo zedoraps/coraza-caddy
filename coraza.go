@@ -312,21 +312,7 @@ func (m corazaModule) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 		}
 	} else if it != nil {
 		m.logViolation(r, tx, it)
-		switch it.Action {
-		case "drop":
-			dropConnection()
-		case "redirect":
-			// Written here, like Caddy's redir: a redirect is not an error to
-			// be rendered by handle_errors.
-			w.Header().Set("Location", it.Data)
-			w.WriteHeader(obtainStatusCodeFromInterruptionOrDefault(it, http.StatusFound))
-			return nil
-		}
-		return caddyhttp.HandlerError{
-			StatusCode: obtainStatusCodeFromInterruptionOrDefault(it, http.StatusOK),
-			ID:         tx.ID(),
-			Err:        interruptionError(it),
-		}
+		return answerInterruption(w, tx, it)
 	}
 
 	ww, processResponse := wrap(w, r, tx)
@@ -337,16 +323,51 @@ func (m corazaModule) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 		err = processResponse(tx, r)
 	}
 	// The request phases did not interrupt, so any interruption now comes from
-	// the response phases (3/4). The interceptor already sent the status code
-	// of a deny or redirect; here we make sure it is logged like a
-	// request-phase block, and carry out a drop, for which nothing was written.
+	// the response phases (3/4). The interceptor has discarded the response,
+	// so it is answered like a request-phase interruption, unless part of the
+	// response has already reached the client: then the response cannot be
+	// replaced any more, and the connection is aborted so that the client
+	// sees an incomplete response rather than a truncated one that looks
+	// complete.
 	if it := tx.Interruption(); it != nil {
 		m.logViolation(r, tx, it)
-		if it.Action == "drop" {
+		if responseStarted(ww) {
 			dropConnection()
 		}
+		return answerInterruption(w, tx, it)
 	}
 	return err
+}
+
+// answerInterruption answers an interruption on a response of which nothing
+// has been sent yet:
+//   - deny returns a handler error with the interruption's status and the
+//     transaction ID, so that handle_errors can render a page; without
+//     handle_errors Caddy sends an empty response with that status.
+//   - redirect writes the status and the Location header, like Caddy's redir;
+//     a redirect is not an error to be rendered by handle_errors.
+//   - drop aborts the request without a response.
+func answerInterruption(w http.ResponseWriter, tx types.Transaction, it *types.Interruption) error {
+	switch it.Action {
+	case "drop":
+		dropConnection()
+	case "redirect":
+		w.Header().Set("Location", it.Data)
+		w.WriteHeader(obtainStatusCodeFromInterruptionOrDefault(it, http.StatusFound))
+		return nil
+	}
+	return caddyhttp.HandlerError{
+		StatusCode: obtainStatusCodeFromInterruptionOrDefault(it, http.StatusOK),
+		ID:         tx.ID(),
+		Err:        interruptionError(it),
+	}
+}
+
+// responseStarted reports whether part of the response written through the
+// interceptor ww has been sent to the client.
+func responseStarted(ww http.ResponseWriter) bool {
+	i, ok := ww.(interface{ responseStarted() bool })
+	return ok && i.responseStarted()
 }
 
 func (m corazaModule) logViolation(r *http.Request, tx types.Transaction, it *types.Interruption) {
