@@ -423,23 +423,61 @@ func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 func newErrorCb(logger *zap.Logger) func(types.MatchedRule) {
 	return func(mr types.MatchedRule) {
 		logMsg := mr.ErrorLog()
+		fields := matchedRuleFields(mr)
 		switch mr.Rule().Severity() {
 		case types.RuleSeverityEmergency,
 			types.RuleSeverityAlert,
 			types.RuleSeverityCritical,
 			types.RuleSeverityError:
-			logger.Error(logMsg)
+			logger.Error(logMsg, fields...)
 		case types.RuleSeverityWarning:
-			logger.Warn(logMsg)
+			logger.Warn(logMsg, fields...)
 		case types.RuleSeverityNotice:
-			logger.Info(logMsg)
+			logger.Info(logMsg, fields...)
 		case types.RuleSeverityInfo:
-			logger.Info(logMsg)
+			logger.Info(logMsg, fields...)
 		case types.RuleSeverityDebug:
-			logger.Debug(logMsg)
+			logger.Debug(logMsg, fields...)
 		default:
-			logger.Warn(logMsg)
+			logger.Warn(logMsg, fields...)
 		}
+	}
+}
+
+// matchedRuleFields returns the details of a matched rule as structured log
+// fields, so that a log consumer does not have to parse the ModSecurity-style
+// message. Field names follow the "WAF rule violation detected" entry where
+// they overlap (rule_id, uri, client_ip, unique_id). Matched variables are
+// listed by name only; their values may hold request data.
+func matchedRuleFields(mr types.MatchedRule) []zap.Field {
+	rule := mr.Rule()
+	matched := make([]string, 0, len(mr.MatchedDatas()))
+	for _, md := range mr.MatchedDatas() {
+		name := md.Variable().Name()
+		if key := md.Key(); key != "" {
+			name += ":" + key
+		}
+		matched = append(matched, name)
+	}
+	return []zap.Field{
+		zap.Int("rule_id", rule.ID()),
+		zap.String("rule_msg", mr.Message()),
+		zap.String("rule_data", mr.Data()),
+		zap.String("severity", rule.Severity().String()),
+		zap.Strings("tags", rule.Tags()),
+		zap.Int("phase", int(rule.Phase())),
+		zap.String("file", rule.File()),
+		zap.Int("line", rule.Line()),
+		zap.String("rev", rule.Revision()),
+		zap.String("ver", rule.Version()),
+		zap.Int("maturity", rule.Maturity()),
+		zap.Int("accuracy", rule.Accuracy()),
+		zap.Strings("matched_vars", matched),
+		zap.Bool("disruptive", mr.Disruptive()),
+		zap.String("uri", mr.URI()),
+		zap.String("client_ip", mr.ClientIPAddress()),
+		zap.String("server_ip", mr.ServerIPAddress()),
+		zap.String("unique_id", mr.TransactionID()),
 	}
 }
 
