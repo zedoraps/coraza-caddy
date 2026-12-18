@@ -191,4 +191,4 @@ require (
 	rsc.io/binaryregexp v0.2.0 // indirect
 )
 
-replace github.com/corazawaf/coraza/v3 => github.com/zedoraps/coraza/v3 v3.8.2-0.20261218093814-ecc015bc9b97
+replace github.com/corazawaf/coraza/v3 => github.com/zedoraps/coraza/v3 v3.8.2-0.20261218095458-48ebf8e3c822
