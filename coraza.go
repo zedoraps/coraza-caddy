@@ -94,6 +94,16 @@ type corazaModule struct {
 	LoadOWASPCRS  bool   `json:"load_owasp_crs"`
 	TxIDReqHeader string `json:"tx_id_req_header"`
 
+	// RedactHeaders names request and response headers whose values are
+	// replaced by REDACTED wherever the WAF writes them: in the audit
+	// record and in the lines of matched rules. RedactURIs rewrites what
+	// matches a regular expression in the same places and in the uri field
+	// of the plugin's lines. See redact.go.
+	RedactHeaders []string       `json:"redact_headers,omitempty"`
+	RedactURIs    []URIRedaction `json:"redact_uris,omitempty"`
+
+	redaction *redaction
+
 	logger  *zap.Logger
 	waf     coraza.WAF
 	poolKey string
@@ -110,6 +120,11 @@ func (corazaModule) CaddyModule() caddy.ModuleInfo {
 // Provision implements caddy.Provisioner.
 func (m *corazaModule) Provision(ctx caddy.Context) error {
 	m.logger = ctx.Logger(m)
+	redaction, err := newRedaction(m.RedactHeaders, m.RedactURIs)
+	if err != nil {
+		return err
+	}
+	m.redaction = redaction
 	configKey := m.computePoolKey()
 
 	wafGenerations.Lock()
@@ -279,6 +294,13 @@ func (m corazaModule) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 		}
 	}
 
+	// Registered before the transaction's logging below is deferred, so
+	// that it ends after the audit record has been written.
+	if m.redaction != nil {
+		m.redaction.begin(id, r.Header)
+		defer endRedaction(id)
+	}
+
 	tx := m.waf.NewTransactionWithID(id)
 	defer func() {
 		m.logDetectionOnlyViolation(r, tx)
@@ -374,7 +396,7 @@ func (m corazaModule) logViolation(r *http.Request, tx types.Transaction, it *ty
 	client, _ := getClientAddress(r)
 	m.logger.Error("WAF rule violation detected",
 		zap.String("hostname", r.Host),
-		zap.String("uri", r.RequestURI),
+		zap.String("uri", redactText(tx.ID(), r.RequestURI)),
 		zap.String("client_ip", client),
 		zap.String("unique_id", tx.ID()),
 		zap.Int("rule_id", it.RuleID),
@@ -405,7 +427,7 @@ func (m corazaModule) logDetectionOnlyViolation(r *http.Request, tx types.Transa
 	client, _ := getClientAddress(r)
 	m.logger.Warn("WAF rule violation detected, not enforced (DetectionOnly)",
 		zap.String("hostname", r.Host),
-		zap.String("uri", r.RequestURI),
+		zap.String("uri", redactText(tx.ID(), r.RequestURI)),
 		zap.String("client_ip", client),
 		zap.String("unique_id", tx.ID()),
 		zap.Int("rule_id", it.RuleID),
@@ -447,6 +469,21 @@ func (m *corazaModule) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			case "directives":
 				m.Directives = value
 			}
+		case "redact_header":
+			names := d.RemainingArgs()
+			if len(names) == 0 {
+				return d.ArgErr()
+			}
+			m.RedactHeaders = append(m.RedactHeaders, names...)
+		case "redact_uri":
+			var pattern, replacement string
+			if !d.Args(&pattern, &replacement) {
+				return d.ArgErr()
+			}
+			if d.NextArg() {
+				return d.ArgErr()
+			}
+			m.RedactURIs = append(m.RedactURIs, URIRedaction{Pattern: pattern, Replacement: replacement})
 		case "tx_id_req_header":
 			var value string
 			if !d.Args(&value) {
@@ -477,7 +514,7 @@ func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 
 func newErrorCb(logger *zap.Logger) func(types.MatchedRule) {
 	return func(mr types.MatchedRule) {
-		logMsg := mr.ErrorLog()
+		logMsg := redactText(mr.TransactionID(), mr.ErrorLog())
 		fields := matchedRuleFields(mr)
 		switch mr.Rule().Severity() {
 		case types.RuleSeverityEmergency,
@@ -516,8 +553,8 @@ func matchedRuleFields(mr types.MatchedRule) []zap.Field {
 	}
 	return []zap.Field{
 		zap.Int("rule_id", rule.ID()),
-		zap.String("rule_msg", mr.Message()),
-		zap.String("rule_data", mr.Data()),
+		zap.String("rule_msg", redactText(mr.TransactionID(), mr.Message())),
+		zap.String("rule_data", redactText(mr.TransactionID(), mr.Data())),
 		zap.String("severity", rule.Severity().String()),
 		zap.Strings("tags", rule.Tags()),
 		zap.Int("phase", int(rule.Phase())),
@@ -529,7 +566,7 @@ func matchedRuleFields(mr types.MatchedRule) []zap.Field {
 		zap.Int("accuracy", rule.Accuracy()),
 		zap.Strings("matched_vars", matched),
 		zap.Bool("disruptive", mr.Disruptive()),
-		zap.String("uri", mr.URI()),
+		zap.String("uri", redactText(mr.TransactionID(), mr.URI())),
 		zap.String("client_ip", mr.ClientIPAddress()),
 		zap.String("server_ip", mr.ServerIPAddress()),
 		zap.String("unique_id", mr.TransactionID()),

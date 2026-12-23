@@ -288,3 +288,20 @@ handle_errors {
 The `WAF rule violation detected` log entry carries the same information in
 the `rule_id` and `action` fields, for blocks raised in the request phases and
 in the response phases alike.
+
+## Keeping secrets out of the logs
+
+`redact_header` and `redact_uri` rewrite what the WAF writes about a request: the audit record (of the serial writer), the lines of matched rules and the plugin's own lines. The access log is Caddy's; use its `filter` encoder there.
+
+- `redact_header <name>...`: the values of these request and response headers, and each part of a value of at least 8 characters (the token after `Basic`, the value of a cookie), become `REDACTED` wherever they occur.
+- `redact_uri <regexp> <replacement>`: every match of the expression is replaced, in the request URI and everywhere else in the output.
+
+```caddy
+coraza_waf {
+ directives `Include /path/to/config.conf`
+ redact_header Authorization Cookie Set-Cookie
+ redact_uri `/token/[^/?#"\s]+` `/token/REDACTED`
+}
+```
+
+A secret that a rule logs after a transformation is another text and stays. The rule lines carry `REQUEST_URI`, which Coraza decodes once: write the expression so that it also matches the decoded form.
