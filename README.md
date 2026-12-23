@@ -289,6 +289,39 @@ The `WAF rule violation detected` log entry carries the same information in
 the `rule_id` and `action` fields, for blocks raised in the request phases and
 in the response phases alike.
 
+## Counting across requests
+
+Rules can count in the persistent collections `IP`, `GLOBAL`, `SESSION` and `USER`, for example to block a client after five failed logins. The [guide of Coraza](https://github.com/zedoraps/coraza/blob/feat/persistent-collections/docs/persistent-collections.md) has tested rules for that and for a request rate.
+
+- `state <name>`: keeps the collections in memory under this name. They survive `caddy reload`, also with `--force` or changed rules, as long as the new config has the name. Give each site a name of its own; sites with the same name share their counters and blocks. Rules that change a persistent collection don't load without it. A restart of Caddy or another name starts from zero.
+- `inspect_handler_errors`: also runs phase 3 for an error that a later handler returns instead of a response, as `basic_auth` does for a wrong password, `file_server` for a missing file (404) and `reverse_proxy` for an upstream that is down (502). Without it only responses that a handler writes are seen. If phase 3 doesn't interrupt, Caddy answers the error as always, with `handle_errors` if there is one. If it does, the client gets the answer of the WAF instead, without headers of the handler such as `WWW-Authenticate`. Rules see the status before `handle_errors` runs. A handler that sets a status, writes nothing and then returns an error is seen with the status it set, although the client gets the one of the error.
+
+```caddy
+example.com {
+ coraza_waf {
+  directives `
+   Include /path/to/config.conf
+   Include /path/to/failed-logins.conf
+  `
+  state example.com
+  inspect_handler_errors
+ }
+ basic_auth {
+  alice {$ALICE_HASH}
+ }
+ reverse_proxy http://192.168.1.15:8080
+}
+```
+
+Until Coraza has a release with persistent collections, build Caddy with both forks. The `replace` in the `go.mod` of this module isn't enough, because xcaddy ignores it. With both checked out next to each other:
+
+```shell
+xcaddy build --with github.com/corazawaf/coraza-caddy/v2=./coraza-caddy \
+  --with github.com/corazawaf/coraza/v3=./coraza
+```
+
+`coraza_waf` must run before `basic_auth`, which `order coraza_waf first` ensures. Behind another proxy, set `trusted_proxies`, or all clients count as one.
+
 ## Keeping secrets out of the logs
 
 `redact_header` and `redact_uri` rewrite what the WAF writes about a request: the audit record (of the serial writer), the lines of matched rules and the plugin's own lines. The access log is Caddy's; use its `filter` encoder there.

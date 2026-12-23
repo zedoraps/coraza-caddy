@@ -5,10 +5,10 @@ package coraza
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 
@@ -19,6 +19,8 @@ import (
 	corazaconf "github.com/corazawaf/coraza-coreruleset/coraza/v3"
 	coreruleset "github.com/corazawaf/coraza-coreruleset/crs/v4"
 	"github.com/corazawaf/coraza/v3"
+	"github.com/corazawaf/coraza/v3/experimental"
+	"github.com/corazawaf/coraza/v3/experimental/persistence"
 	"github.com/corazawaf/coraza/v3/types"
 	"github.com/jcchavezs/mergefs"
 	mergefsio "github.com/jcchavezs/mergefs/io"
@@ -102,7 +104,17 @@ type corazaModule struct {
 	RedactHeaders []string       `json:"redact_headers,omitempty"`
 	RedactURIs    []URIRedaction `json:"redact_uris,omitempty"`
 
+	// State names the persistent collections of the site. Modules with the
+	// same name share them. See state.go.
+	State string `json:"state,omitempty"`
+
+	// InspectHandlerErrors runs the response header phase for an error that a
+	// later handler returns instead of a response, as basic_auth does for a
+	// wrong password.
+	InspectHandlerErrors bool `json:"inspect_handler_errors,omitempty"`
+
 	redaction *redaction
+	store     *persistence.MemoryStore
 
 	logger  *zap.Logger
 	waf     coraza.WAF
@@ -125,6 +137,9 @@ func (m *corazaModule) Provision(ctx caddy.Context) error {
 		return err
 	}
 	m.redaction = redaction
+	if err := m.acquireState(); err != nil {
+		return err
+	}
 	configKey := m.computePoolKey()
 
 	wafGenerations.Lock()
@@ -217,8 +232,18 @@ func (m *corazaModule) buildWAF() (coraza.WAF, *fileTracker, error) {
 		}
 	}
 
+	if m.store != nil {
+		config = experimental.WAFConfigWithPersistence(config, m.store)
+	}
+
 	waf, err := coraza.NewWAF(config)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := m.checkState(waf); err != nil {
+		if c, ok := waf.(io.Closer); ok {
+			_ = c.Close()
+		}
 		return nil, nil, err
 	}
 	return waf, files, nil
@@ -228,21 +253,11 @@ func (m *corazaModule) buildWAF() (coraza.WAF, *fileTracker, error) {
 // fields that affect WAF construction. Two modules with identical configs
 // will produce the same key, enabling WAF reuse across reloads.
 func (m *corazaModule) computePoolKey() string {
+	// The fields are quoted, so that a text in one can't pass for another field: a
+	// site would get the WAF of another one. The order of the files counts, as rules
+	// run in it. Sites with the same rules but another state need a WAF of their own.
 	h := sha256.New()
-	h.Write([]byte(m.Directives))
-	h.Write([]byte{0}) // separator
-
-	sorted := make([]string, len(m.Include))
-	copy(sorted, m.Include)
-	sort.Strings(sorted)
-	for _, inc := range sorted {
-		h.Write([]byte(inc))
-		h.Write([]byte{0})
-	}
-
-	if m.LoadOWASPCRS {
-		h.Write([]byte("crs"))
-	}
+	fmt.Fprintf(h, "%q %q %t %q", m.Directives, m.Include, m.LoadOWASPCRS, m.State)
 	return fmt.Sprintf("coraza-waf-%x", h.Sum(nil))
 }
 
@@ -254,7 +269,7 @@ func (m *corazaModule) Validate() error {
 // Cleanup implements caddy.CleanerUpper.
 func (m *corazaModule) Cleanup() error {
 	_, err := wafPool.Delete(m.poolKey)
-	return err
+	return errors.Join(err, m.releaseState())
 }
 
 // interruptionError describes a WAF interruption. Caddy exposes the message as
@@ -343,6 +358,8 @@ func (m corazaModule) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 	err := next.ServeHTTP(ww, r)
 	if err == nil {
 		err = processResponse(tx, r)
+	} else if m.InspectHandlerErrors {
+		inspectHandlerError(ww, err)
 	}
 	// The request phases did not interrupt, so any interruption now comes from
 	// the response phases (3/4). The interceptor has discarded the response,
@@ -484,6 +501,18 @@ func (m *corazaModule) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			m.RedactURIs = append(m.RedactURIs, URIRedaction{Pattern: pattern, Replacement: replacement})
+		case "inspect_handler_errors":
+			if d.NextArg() {
+				return d.ArgErr()
+			}
+			m.InspectHandlerErrors = true
+		case "state":
+			if !d.AllArgs(&m.State) {
+				return d.ArgErr()
+			}
+			if m.State == "" {
+				return d.Err("state needs a name")
+			}
 		case "tx_id_req_header":
 			var value string
 			if !d.Args(&value) {

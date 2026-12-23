@@ -5,6 +5,7 @@ package coraza
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -97,6 +98,35 @@ func (i *rwInterceptor) WriteHeader(statusCode int) {
 		// if the response body isn't accessible or processable we can already allow flushing
 		// we need to set this flag before the first call to Flush()
 		i.allowFlushing = true
+	}
+}
+
+// inspectError runs the response header phase for an error response that a later
+// middleware, usually the server, will write. The response is not written here.
+func (i *rwInterceptor) inspectError(statusCode int) {
+	if i.wroteHeader || i.isHijacked || i.tx.IsInterrupted() {
+		return
+	}
+	for k, vv := range i.w.Header() {
+		for _, v := range vv {
+			i.tx.AddResponseHeader(k, v)
+		}
+	}
+	if it := i.tx.ProcessResponseHeaders(statusCode, i.proto); it != nil {
+		i.interrupt(it)
+	}
+}
+
+// inspectHandlerError passes the status of an error returned by the next handler
+// to the interceptor ww.
+func inspectHandlerError(ww http.ResponseWriter, err error) {
+	statusCode := http.StatusInternalServerError
+	var handlerErr caddyhttp.HandlerError
+	if errors.As(err, &handlerErr) && handlerErr.StatusCode != 0 {
+		statusCode = handlerErr.StatusCode
+	}
+	if i, ok := ww.(interface{ inspectError(int) }); ok {
+		i.inspectError(statusCode)
 	}
 }
 
@@ -268,6 +298,7 @@ type responseWriter interface {
 	io.ReaderFrom
 	http.Flusher
 	responseStarted() bool
+	inspectError(statusCode int)
 }
 
 var _ responseWriter = (*rwInterceptor)(nil)
