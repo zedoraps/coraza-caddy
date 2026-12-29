@@ -1490,3 +1490,66 @@ func TestLogDetectionOnlyViolation(t *testing.T) {
 		})
 	}
 }
+
+// TestInformationalResponse checks that the final response is inspected and sent, not
+// the informational one before it. A client asks for one with Expect: 100-continue.
+func TestInformationalResponse(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/early" {
+			w.Header().Set("Link", "</style.css>; rel=preload")
+			w.WriteHeader(http.StatusEarlyHints)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("X-Origin", "final")
+		if r.FormValue("missing") != "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(origin.Close)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	ln.Close()
+	caddytest.NewTester(t).InitServer(fmt.Sprintf(`{
+		admin localhost:%d
+		auto_https off
+		order coraza_waf first
+	}
+	http://%s {
+		coraza_waf {
+			directives `+"`"+`
+				SecRuleEngine On
+				SecRequestBodyAccess On
+				SecRule RESPONSE_STATUS "@streq 401" "id:1,phase:3,deny,status:429,nolog"
+			`+"`"+`
+		}
+		reverse_proxy %s
+	}`, caddytest.Default.AdminPort, addr, origin.Listener.Addr()), "caddyfile")
+
+	for _, h2c := range []bool{false, true} {
+		client := interruptionClient(h2c)
+		for _, path := range []string{"/", "/early"} {
+			for _, expect := range []string{"", "100-continue"} {
+				for query, want := range map[string]int{"": http.StatusTooManyRequests, "?missing=1": http.StatusNotFound} {
+					t.Run(fmt.Sprintf("h2c=%v %s%s Expect=%s", h2c, path, query, expect), func(t *testing.T) {
+						req, err := http.NewRequest(http.MethodPost, "http://"+addr+path+query, strings.NewReader("user=a"))
+						require.NoError(t, err)
+						if expect != "" {
+							req.Header.Set("Expect", expect)
+						}
+						res, err := client.Do(req)
+						require.NoError(t, err)
+						defer res.Body.Close()
+						require.Equal(t, want, res.StatusCode)
+						if want == http.StatusNotFound {
+							require.Equal(t, "final", res.Header.Get("X-Origin"))
+						}
+					})
+				}
+			}
+		}
+	}
+}
