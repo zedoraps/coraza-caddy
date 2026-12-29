@@ -6,6 +6,7 @@ package coraza
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -184,4 +185,38 @@ SecRule RESPONSE_HEADERS:Set-Cookie "@rx session=(\w+)" "id:5,phase:5,log,pass,c
 		require.NotContains(t, line, "RESPONSESECRET")
 		require.Contains(t, line, "REDACTED")
 	}
+}
+
+// TestRedactionHandlerError does the same with a header that a handler sets before it
+// returns an error.
+func TestRedactionHandlerError(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	t.Cleanup(cancel)
+	m := &corazaModule{
+		Directives: `SecRuleEngine On
+SecRule RESPONSE_HEADERS:Set-Cookie "@rx .+" "id:3,phase:3,log,pass,msg:'%{MATCHED_VAR}',logdata:'%{MATCHED_VAR}'"`,
+		RedactHeaders:        []string{"Set-Cookie"},
+		InspectHandlerErrors: true,
+		logger:               zap.New(core),
+	}
+	var err error
+	m.redaction, err = newRedaction(m.RedactHeaders, nil)
+	require.NoError(t, err)
+	m.waf, _, err = m.buildWAF()
+	require.NoError(t, err)
+
+	reqCtx := context.WithValue(ctx, caddy.ReplacerCtxKey, caddy.NewReplacer())
+	reqCtx = context.WithValue(reqCtx, caddyhttp.ServerCtxKey, &caddyhttp.Server{})
+	req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(reqCtx)
+	failed := caddyhttp.Error(http.StatusBadGateway, errors.New("upstream is down"))
+	require.Equal(t, failed, m.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.Header().Set("Set-Cookie", "session=RESPONSESECRET; Path=/")
+		return failed
+	})))
+
+	require.Equal(t, 1, logs.Len())
+	line := fmt.Sprint(logs.All()[0].Message, logs.All()[0].ContextMap())
+	require.NotContains(t, line, "RESPONSESECRET")
+	require.Contains(t, line, "REDACTED")
 }

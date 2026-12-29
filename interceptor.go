@@ -120,6 +120,7 @@ func (i *rwInterceptor) inspectError(statusCode int) {
 			i.tx.AddResponseHeader(k, v)
 		}
 	}
+	addResponseSecrets(i.tx.ID(), i.w.Header())
 	if it := i.tx.ProcessResponseHeaders(statusCode, i.proto); it != nil {
 		i.interrupt(it)
 	}
