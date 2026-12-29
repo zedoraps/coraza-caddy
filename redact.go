@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -70,7 +70,7 @@ type redaction struct {
 // handler and the secrets of its request.
 type txRedaction struct {
 	*redaction
-	secrets []string
+	secrets *secretSet
 }
 
 // txRedactions holds the running transactions of handlers with a
@@ -105,7 +105,7 @@ func newRedaction(headers []string, uris []URIRedaction) (*redaction, error) {
 }
 
 func (r *redaction) begin(id string, header http.Header) {
-	txRedactions.Store(id, &txRedaction{redaction: r, secrets: r.secretsIn(header)})
+	txRedactions.Store(id, &txRedaction{redaction: r, secrets: newSecretSet(r.secretsIn(header))})
 }
 
 // addResponseSecrets adds the secrets of the response headers, before the rules of
@@ -116,8 +116,8 @@ func addResponseSecrets(id string, header http.Header) {
 		return
 	}
 	t := v.(*txRedaction)
-	if more := t.secretsIn(header); len(more) > 0 {
-		txRedactions.Store(id, &txRedaction{redaction: t.redaction, secrets: longestFirst(append(more, t.secrets...))})
+	if secrets := t.secrets.add(t.secretsIn(header)); secrets != t.secrets {
+		txRedactions.Store(id, &txRedaction{redaction: t.redaction, secrets: secrets})
 	}
 }
 
@@ -179,25 +179,25 @@ func (r *redaction) secretsIn(header map[string][]string) []string {
 	for s := range seen {
 		secrets = append(secrets, s)
 	}
-	return longestFirst(secrets)
+	return secrets
 }
 
 // longestFirst sorts secrets so that a value is replaced before its parts.
 func longestFirst(secrets []string) []string {
-	sort.Slice(secrets, func(i, j int) bool {
-		if len(secrets[i]) != len(secrets[j]) {
-			return len(secrets[i]) > len(secrets[j])
-		}
-		return secrets[i] < secrets[j]
-	})
+	slices.SortFunc(secrets, compareSecrets)
 	return secrets
 }
 
-// text returns s without the given secrets and with the URI rules applied.
-func (r *redaction) text(s string, secrets []string) string {
-	for _, secret := range secrets {
-		s = strings.ReplaceAll(s, secret, redactedValue)
+func compareSecrets(a, b string) int {
+	if len(a) != len(b) {
+		return len(b) - len(a)
 	}
+	return strings.Compare(a, b)
+}
+
+// text returns s without the given secrets and with the URI rules applied.
+func (r *redaction) text(s string, secrets *secretSet) string {
+	s = secrets.hide(s)
 	for _, u := range r.uris {
 		s = u.re.ReplaceAllString(s, u.replacement)
 	}
@@ -228,9 +228,7 @@ func filterAuditLog(al plugintypes.AuditLog, record []byte) []byte {
 	t := v.(*txRedaction)
 	secrets := t.secrets
 	if al.Transaction().HasResponse() {
-		if more := t.secretsIn(al.Transaction().Response().Headers()); len(more) > 0 {
-			secrets = longestFirst(append(more, t.secrets...))
-		}
+		secrets = secrets.add(t.secretsIn(al.Transaction().Response().Headers()))
 	}
 	rewrite := func(s string) string { return t.text(s, secrets) }
 	if trimmed := bytes.TrimSpace(record); len(trimmed) > 0 && trimmed[0] == '{' {
