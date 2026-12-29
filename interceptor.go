@@ -73,6 +73,13 @@ func (i *rwInterceptor) WriteHeader(statusCode int) {
 		return
 	}
 
+	// An informational response such as 100 Continue comes before the final one,
+	// which is the one to inspect.
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		i.w.WriteHeader(statusCode)
+		return
+	}
+
 	for k, vv := range i.w.Header() {
 		for _, v := range vv {
 			i.tx.AddResponseHeader(k, v)
