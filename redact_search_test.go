@@ -34,7 +34,8 @@ func TestSecretSetCost(t *testing.T) {
 }
 
 // TestSecretSetEqualsOneByOne compares the search for all secrets with the
-// definition of the result: the secrets replaced one by one, longest first.
+// definition of the result: the secrets replaced one by one, longest first, by
+// a character that no secret has. That becomes REDACTED at the end.
 func TestSecretSetEqualsOneByOne(t *testing.T) {
 	random := rand.New(rand.NewSource(1))
 	text := func(alphabet string, n int) string {
@@ -44,10 +45,9 @@ func TestSecretSetEqualsOneByOne(t *testing.T) {
 		}
 		return string(b)
 	}
-	// Few letters make secrets that overlap and contain each other. Those of
-	// "REDACTED" also match text that a replacement has put there.
+	// Few letters make secrets that overlap and contain each other.
 	alphabets := []string{"a", "ab", "abc", "ab\x00\xff", "aä", "abD", "abRE", "REDACT"}
-	joined, hidden := 0, 0
+	hidden := 0
 	for range 300000 {
 		alphabet := alphabets[random.Intn(len(alphabets))]
 		secrets := make([]string, random.Intn(8))
@@ -58,17 +58,30 @@ func TestSecretSetEqualsOneByOne(t *testing.T) {
 		s := text(alphabet, random.Intn(40))
 		want := s
 		for _, secret := range set.secrets {
-			want = strings.ReplaceAll(want, secret, redactedValue)
+			want = strings.ReplaceAll(want, secret, "*")
 		}
+		want = strings.ReplaceAll(want, "*", redactedValue)
 		if got := set.hide(s); got != want {
 			t.Fatalf("%q without %q is %q, want %q", s, set.secrets, got, want)
 		}
-		if set.joins {
-			joined++
-		} else if want != s {
+		if want != s {
 			hidden++
 		}
 	}
-	require.Greater(t, hidden, 50000)
-	require.Greater(t, joined, 50000)
+	require.Greater(t, hidden, 100000)
+}
+
+// TestSecretSetGrowth sends all pieces of REDACTED as secrets, each as the
+// value of a Cookie header. A byte of the text may become one REDACTED.
+func TestSecretSetGrowth(t *testing.T) {
+	r, err := newRedaction([]string{"Cookie"}, nil)
+	require.NoError(t, err)
+	var pieces []string
+	for i := range redactedValue {
+		for j := i + 1; j <= len(redactedValue); j++ {
+			pieces = append(pieces, redactedValue[i:j])
+		}
+	}
+	text := "Attack DETECTED"
+	require.LessOrEqual(t, len(newSecretSet(r.secretsIn(http.Header{"Cookie": pieces})).hide(text)), len(text)*len(redactedValue))
 }

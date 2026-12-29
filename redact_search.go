@@ -13,10 +13,11 @@ import (
 // secretSet hides the secrets of a transaction. The client chooses how many
 // there are, so a text is searched once for all of them (Aho-Corasick) and
 // not once per secret. The result is that of replacing them one by one, the
-// longest first.
+// longest first, except that a REDACTED is never searched again: secrets that
+// are pieces of it, such as "D" and "ED", would make a text thousands of
+// times longer.
 type secretSet struct {
 	secrets []string // longest first, no duplicates
-	joins   bool     // see joinsRedacted
 
 	build sync.Once // the fields below, when the first text is searched
 	nodes []secretNode
@@ -34,25 +35,7 @@ type secretNode struct {
 }
 
 func newSecretSet(secrets []string) *secretSet {
-	s := &secretSet{secrets: slices.Compact(longestFirst(secrets))}
-	// Nothing is replaced before the first secret.
-	s.joins = len(s.secrets) > 1 && slices.ContainsFunc(s.secrets[1:], joinsRedacted)
-	return s
-}
-
-// joinsRedacted reports whether a secret can match a text that contains
-// (a part of) an earlier replacement, such as "Dabcdefgh" in
-// "REDACTEDabcdefgh".
-func joinsRedacted(secret string) bool {
-	if strings.Contains(secret, redactedValue) || strings.Contains(redactedValue, secret) {
-		return true
-	}
-	for i := 1; i < len(redactedValue); i++ {
-		if strings.HasPrefix(secret, redactedValue[i:]) || strings.HasSuffix(secret, redactedValue[:i]) {
-			return true
-		}
-	}
-	return false
+	return &secretSet{secrets: slices.Compact(longestFirst(secrets))}
 }
 
 // add returns the set with more secrets: s itself if it has them all.
@@ -82,13 +65,6 @@ func (s *secretSet) hide(text string) string {
 		}
 	}
 	if len(hits) == 0 {
-		return text
-	}
-	if s.joins {
-		// A replacement can lead to new hits.
-		for _, secret := range s.secrets {
-			text = strings.ReplaceAll(text, secret, redactedValue)
-		}
 		return text
 	}
 
