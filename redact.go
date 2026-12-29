@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
+	"github.com/corazawaf/coraza/v3/types"
 )
 
 // Redaction keeps secrets of a request out of what the WAF writes about
@@ -26,6 +27,10 @@ import (
 //     minSecretPart characters (the token of "Basic <token>", the value
 //     of a cookie; see secretsIn), is replaced by REDACTED wherever it
 //     occurs, also where a rule quotes it as matched data.
+//     What the server writes itself (the client address, the time, the IDs,
+//     the server's name, and the file, message, tags and other metadata of
+//     a rule) is no place for a secret and stays, so that a client cannot
+//     hide it with a cookie of the same value.
 //   - redact_uri <regexp> <replacement>: every match of the expression is
 //     replaced, in the request URI and everywhere else in the same output
 //     (a Referer header, the [uri "..."] of a rule line).
@@ -197,7 +202,11 @@ func compareSecrets(a, b string) int {
 
 // text returns s without the given secrets and with the URI rules applied.
 func (r *redaction) text(s string, secrets *secretSet) string {
-	s = secrets.hide(s)
+	return r.uri(secrets.hide(s))
+}
+
+// uri returns s with the URI rules applied.
+func (r *redaction) uri(s string) string {
 	for _, u := range r.uris {
 		s = u.re.ReplaceAllString(s, u.replacement)
 	}
@@ -215,6 +224,127 @@ func redactText(id, s string) string {
 	return t.text(s, t.secrets)
 }
 
+// redactMessage is redactText for the message of a rule: one that the rule
+// has word for word comes from the server.
+func redactMessage(id, msg, rawRule string) string {
+	if hasMessage(rawRule, msg) {
+		return msg
+	}
+	return redactText(id, msg)
+}
+
+// hasMessage reports whether msg is the message in the text of a rule, and
+// not one with the value of a variable in it.
+func hasMessage(rawRule, msg string) bool {
+	return msg != "" && strings.Contains(rawRule, "msg:'"+msg+"'")
+}
+
+// redactRuleLine returns the line of a matched rule (MatchedRule.ErrorLog)
+// as it may be logged for the transaction.
+func redactRuleLine(id, line, rawRule string) string {
+	v, ok := txRedactions.Load(id)
+	if !ok {
+		return line
+	}
+	t := v.(*txRedaction)
+	return t.ruleLine(line, t.secrets, func(msg string) bool { return hasMessage(rawRule, msg) })
+}
+
+// lineServerFields are the fields of a rule line that hold nothing of the
+// client's choice.
+var lineServerFields = map[string]bool{
+	"client": true, "file": true, "line": true, "id": true, "rev": true, "severity": true, "ver": true,
+	"maturity": true, "accuracy": true, "tag": true, "hostname": true, "unique_id": true, "matches_omitted": true,
+}
+
+// ruleLine redacts a line of the form
+//
+//	[client "192.0.2.1"] Coraza: Warning. <message> [file "x.conf"] [line "1"] ...
+//
+// except for the fields of the server and a message that static accepts. The
+// message and the values are escaped, so every other quote ends a value. A
+// line of another form is redacted as a whole.
+func (r *redaction) ruleLine(line string, secrets *secretSet, static func(msg string) bool) string {
+	parts := splitQuotes(line)
+	if len(parts) < 3 || len(parts)%2 == 0 || parts[0] != "[client " {
+		return r.text(line, secrets)
+	}
+	action, msg, ok := strings.Cut(parts[2], ". ")
+	msg, ok2 := strings.CutSuffix(msg, " [file ")
+	if !ok || !ok2 || !strings.HasPrefix(action, "] Coraza: ") {
+		return r.text(line, secrets)
+	}
+	for i := 3; i < len(parts); i += 2 {
+		name := strings.TrimSpace(parts[i-1][strings.LastIndexByte(parts[i-1], '[')+1:])
+		if !lineServerFields[name] && !(name == "msg" && static(parts[i])) {
+			parts[i] = secrets.hide(parts[i])
+		}
+	}
+	if !static(msg) {
+		msg = secrets.hide(msg)
+	}
+	parts[2] = action + ". " + msg + " [file "
+	return r.uri(strings.Join(parts, `"`))
+}
+
+// splitQuotes splits s at the quotes that no backslash escapes.
+func splitQuotes(s string) []string {
+	var parts []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
+}
+
+// recordServerFields are the fields of a JSON audit record that hold nothing
+// of the client's choice, except for the host name in server_id, which the
+// plugin's own lines show as well. The text of a rule (messages.data.raw)
+// is not among them, as a rule may compare a header with a secret.
+var recordServerFields = map[string]bool{
+	"transaction.timestamp":            true,
+	"transaction.id":                   true,
+	"transaction.client_ip":            true,
+	"transaction.host_ip":              true,
+	"transaction.server_id":            true,
+	"transaction.highest_severity":     true,
+	"transaction.producer.connector":   true,
+	"transaction.producer.version":     true,
+	"transaction.producer.server":      true,
+	"transaction.producer.rule_engine": true,
+	"transaction.producer.stopwatch":   true,
+	"transaction.producer.rulesets":    true,
+	"transaction.producer.sensor_id":   true,
+	"transaction.producer.webapp_id":   true,
+	"transaction.interruption.action":  true,
+	"messages.actionset":               true,
+	"messages.data.file":               true,
+	"messages.data.rev":                true,
+	"messages.data.ver":                true,
+	"messages.data.tags":               true,
+}
+
+// staticMessages returns the messages in the record that their rule has word
+// for word.
+func staticMessages(al plugintypes.AuditLog) map[string]bool {
+	static := map[string]bool{}
+	// Without part K a message has no data.
+	if slices.Contains(al.Parts(), types.AuditLogPartRulesMatched) {
+		for _, m := range al.Messages() {
+			if data := m.Data(); hasMessage(data.Raw(), data.Msg()) {
+				static[data.Msg()] = true
+			}
+		}
+	}
+	return static
+}
+
 // filterAuditLog redacts a formatted audit record, with the secrets of the
 // response headers that are in the record.
 func filterAuditLog(al plugintypes.AuditLog, record []byte) []byte {
@@ -230,23 +360,47 @@ func filterAuditLog(al plugintypes.AuditLog, record []byte) []byte {
 	if al.Transaction().HasResponse() {
 		secrets = secrets.add(t.secretsIn(al.Transaction().Response().Headers()))
 	}
-	rewrite := func(s string) string { return t.text(s, secrets) }
 	if trimmed := bytes.TrimSpace(record); len(trimmed) > 0 && trimmed[0] == '{' {
-		if out, ok := rewriteJSONValues(record, rewrite); ok {
+		static := staticMessages(al)
+		isStatic := func(msg string) bool { return static[msg] }
+		if out, ok := rewriteJSONValues(record, func(path, s string) string {
+			switch {
+			case recordServerFields[path], (path == "messages.message" || path == "messages.data.msg") && static[s]:
+				return t.uri(s)
+			case path == "messages.error_message":
+				return t.ruleLine(s, secrets, isStatic)
+			}
+			return t.text(s, secrets)
+		}); ok {
 			return out
 		}
 	}
-	return []byte(rewrite(string(record)))
+	return []byte(t.text(string(record), secrets))
 }
 
 // rewriteJSONValues returns the JSON text with f applied to the text of
-// every string that is a value, not a key. Everything else, and a string
-// that f leaves alone, is copied byte for byte. It reports false for a
-// text it cannot follow (an unterminated or invalid string).
-func rewriteJSONValues(in []byte, f func(string) string) ([]byte, bool) {
+// every string that is a value, not a key. The path that f gets has the keys
+// that lead to the value, with dots between them. Everything else, and a
+// string that f leaves alone, is copied byte for byte. It reports false for
+// a text it cannot follow (an unterminated or invalid string).
+func rewriteJSONValues(in []byte, f func(path, text string) string) ([]byte, bool) {
 	out := make([]byte, 0, len(in))
+	// For each open object and array the path of its values, and before the
+	// key's part of it the path of the object.
+	type level struct{ parent, path string }
+	levels := []level{{}}
 	for i := 0; i < len(in); {
 		if in[i] != '"' {
+			switch in[i] {
+			case '{', '[':
+				path := levels[len(levels)-1].path
+				levels = append(levels, level{path, path})
+			case '}', ']':
+				if len(levels) == 1 {
+					return nil, false
+				}
+				levels = levels[:len(levels)-1]
+			}
 			out = append(out, in[i])
 			i++
 			continue
@@ -268,6 +422,11 @@ func rewriteJSONValues(in []byte, f func(string) string) ([]byte, bool) {
 			next++
 		}
 		if next < len(in) && in[next] == ':' {
+			last := &levels[len(levels)-1]
+			last.path = string(literal[1 : len(literal)-1])
+			if last.parent != "" {
+				last.path = last.parent + "." + last.path
+			}
 			out = append(out, literal...)
 			continue
 		}
@@ -275,7 +434,7 @@ func rewriteJSONValues(in []byte, f func(string) string) ([]byte, bool) {
 		if err := json.Unmarshal(literal, &text); err != nil {
 			return nil, false
 		}
-		rewritten := f(text)
+		rewritten := f(levels[len(levels)-1].path, text)
 		if rewritten == text {
 			out = append(out, literal...)
 			continue

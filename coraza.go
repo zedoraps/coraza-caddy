@@ -543,7 +543,7 @@ func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error)
 
 func newErrorCb(logger *zap.Logger) func(types.MatchedRule) {
 	return func(mr types.MatchedRule) {
-		logMsg := redactText(mr.TransactionID(), mr.ErrorLog())
+		logMsg := redactRuleLine(mr.TransactionID(), mr.ErrorLog(), mr.Rule().Raw())
 		fields := matchedRuleFields(mr)
 		switch mr.Rule().Severity() {
 		case types.RuleSeverityEmergency,
@@ -582,7 +582,7 @@ func matchedRuleFields(mr types.MatchedRule) []zap.Field {
 	}
 	return []zap.Field{
 		zap.Int("rule_id", rule.ID()),
-		zap.String("rule_msg", redactText(mr.TransactionID(), mr.Message())),
+		zap.String("rule_msg", redactMessage(mr.TransactionID(), mr.Message(), rule.Raw())),
 		zap.String("rule_data", redactText(mr.TransactionID(), mr.Data())),
 		zap.String("severity", rule.Severity().String()),
 		zap.Strings("tags", rule.Tags()),

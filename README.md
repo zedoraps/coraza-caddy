@@ -326,7 +326,7 @@ xcaddy build --with github.com/corazawaf/coraza-caddy/v2=./coraza-caddy \
 
 `redact_header` and `redact_uri` rewrite what the WAF writes about a request: the audit record (of the serial writer), the lines of matched rules and the plugin's own lines. The access log is Caddy's; use its `filter` encoder there.
 
-- `redact_header <name>...`: the values of these request and response headers, and each part of a value of at least 8 characters (the token after `Basic`, the value of a cookie), become `REDACTED` wherever they occur.
+- `redact_header <name>...`: the values of these request and response headers, and each part of a value of at least 8 characters (the token after `Basic`, the value of a cookie), become `REDACTED` wherever they occur. What the server writes itself stays: the client address, the time, the IDs, the server's name, and the file, message, tags and other metadata of a rule. Otherwise a client could hide its own address with a cookie of that value.
 - `redact_uri <regexp> <replacement>`: every match of the expression is replaced, in the request URI and everywhere else in the output.
 
 ```caddy
