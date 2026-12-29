@@ -108,6 +108,19 @@ func (r *redaction) begin(id string, header http.Header) {
 	txRedactions.Store(id, &txRedaction{redaction: r, secrets: r.secretsIn(header)})
 }
 
+// addResponseSecrets adds the secrets of the response headers, before the rules of
+// the response phases can log them.
+func addResponseSecrets(id string, header http.Header) {
+	v, ok := txRedactions.Load(id)
+	if !ok {
+		return
+	}
+	t := v.(*txRedaction)
+	if more := t.secretsIn(header); len(more) > 0 {
+		txRedactions.Store(id, &txRedaction{redaction: t.redaction, secrets: longestFirst(append(more, t.secrets...))})
+	}
+}
+
 func endRedaction(id string) {
 	txRedactions.Delete(id)
 }
@@ -202,8 +215,8 @@ func redactText(id, s string) string {
 	return t.text(s, t.secrets)
 }
 
-// filterAuditLog redacts a formatted audit record. The response headers
-// are known only now, so their secrets are collected here.
+// filterAuditLog redacts a formatted audit record, with the secrets of the
+// response headers that are in the record.
 func filterAuditLog(al plugintypes.AuditLog, record []byte) []byte {
 	if al == nil || al.Transaction() == nil {
 		return record

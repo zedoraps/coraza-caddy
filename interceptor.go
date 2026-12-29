@@ -85,6 +85,7 @@ func (i *rwInterceptor) WriteHeader(statusCode int) {
 			i.tx.AddResponseHeader(k, v)
 		}
 	}
+	addResponseSecrets(i.tx.ID(), i.w.Header())
 
 	i.statusCode = statusCode
 

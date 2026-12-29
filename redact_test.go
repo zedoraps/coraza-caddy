@@ -6,6 +6,7 @@ package coraza
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -145,4 +146,42 @@ SecRule REQUEST_URI "@beginsWith /token/" "id:2,phase:1,log,deny,status:403"`,
 	count := 0
 	txRedactions.Range(func(any, any) bool { count++; return true })
 	require.Zero(t, count, "the transaction's secrets are kept after it ended")
+}
+
+// TestRedactionResponseHeaders lets rules of the response phases quote a header that
+// the origin sets.
+func TestRedactionResponseHeaders(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	t.Cleanup(cancel)
+	m := &corazaModule{
+		Directives: `SecRuleEngine On
+SecRule RESPONSE_HEADERS:Set-Cookie "@rx .+" "id:3,phase:3,log,pass,msg:'%{MATCHED_VAR}',logdata:'%{MATCHED_VAR}'"
+SecRule RESPONSE_HEADERS:Set-Cookie "@rx session=(\w+)" "id:5,phase:5,log,pass,capture,logdata:'%{TX.1}'"`,
+		RedactHeaders: []string{"Set-Cookie"},
+		logger:        zap.New(core),
+	}
+	redaction, err := newRedaction(m.RedactHeaders, nil)
+	require.NoError(t, err)
+	m.redaction = redaction
+	m.waf, _, err = m.buildWAF()
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqCtx := context.WithValue(ctx, caddy.ReplacerCtxKey, caddy.NewReplacer())
+	reqCtx = context.WithValue(reqCtx, caddyhttp.ServerCtxKey, &caddyhttp.Server{})
+	w := httptest.NewRecorder()
+	require.NoError(t, m.ServeHTTP(w, req.WithContext(reqCtx), caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.Header().Add("Set-Cookie", "session=RESPONSESECRET; Path=/")
+		_, err := w.Write([]byte("ok"))
+		return err
+	})))
+	require.Equal(t, "session=RESPONSESECRET; Path=/", w.Header().Get("Set-Cookie"))
+
+	require.Equal(t, 2, logs.Len())
+	for _, entry := range logs.All() {
+		line := fmt.Sprint(entry.Message, entry.ContextMap())
+		require.NotContains(t, line, "RESPONSESECRET")
+		require.Contains(t, line, "REDACTED")
+	}
 }
